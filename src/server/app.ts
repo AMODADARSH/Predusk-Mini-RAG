@@ -505,5 +505,14 @@ export function createApiApp(): Express {
     res.status(404).json({ error: 'API route not found.' });
   });
 
+  // Catch-all Express error middleware so unexpected errors return JSON cleanly
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled Express API error:', err);
+    const formatted = formatApiError(err, 'Internal server error.');
+    if (!res.headersSent) {
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   return app;
 }

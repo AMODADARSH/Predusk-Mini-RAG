@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { extractText } from 'unpdf';
 import type { SourceType } from '../shared/types.ts';
 
 const ALLOWED_EXTENSIONS = new Set(['.txt', '.md', '.markdown', '.pdf']);
@@ -44,6 +43,7 @@ export async function parseUploadedFile(
     .trim();
 
   if (ext === '.pdf') {
+    const { extractText } = await import('unpdf');
     const result = await extractText(new Uint8Array(buffer), { mergePages: true });
     const extracted = result.text ?? '';
 
