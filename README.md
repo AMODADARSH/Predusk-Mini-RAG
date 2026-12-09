@@ -58,7 +58,7 @@ Verbatim Lab is a production-minded Mini RAG web application built with React, T
 
 | Stage | Provider / Algorithm | Default Configuration |
 | :--- | :--- | :--- |
-| **Chunking** | Heading-aware recursive splitter (`src/server/chunker.ts`) | `900` target tokens (configurable `300–1200`), `15%` overlap (`~135` tokens). Captures Markdown/numbered headings as `section` metadata alongside `source`, `title`, `position`, `charStart`, `charEnd`, and `tokenCount`. |
+| **Chunking** | Heading-aware recursive splitter (`api/index.ts`) | `900` target tokens (configurable `300–1200`), `15%` overlap (`~135` tokens). Captures Markdown/numbered headings as `section` metadata alongside `source`, `title`, `position`, `charStart`, `charEnd`, and `tokenCount`. |
 | **Embeddings** | Google `gemini-embedding-2` | `768` dims, `RETRIEVAL_DOCUMENT` at ingest, `RETRIEVAL_QUERY` at query time, L2-normalized. |
 | **Retriever** | Hybrid Dense Cosine + Okapi BM25 RRF + MMR (`src/lib/vectorMath.ts`) | Combines exact 768d cosine similarity with technical-aware Okapi BM25 (`k1 = 1.5`, `b = 0.75`) via Reciprocal Rank Fusion (`α = 0.65`, `k = 60`, toggleable to Dense Only), then applies MMR (`λ = 0.70`) to select Top-`8` diverse candidates. |
 | **Reranker** | Google `gemini-decision-1` (Decisions API `v1beta`) | Scores all `8` MMR candidates in a single batched zero-output-token call against a 5-level relevance rubric (`0–4`, normalized to `0.00–1.00`). Keeps Top-`4` chunks with `rerankScore >= 0.28`. |
@@ -111,7 +111,7 @@ Verbatim Lab includes a built-in **Evaluation Suite** tab that seeds the 3-docum
 
 ## Deploying to Vercel (Recommended — Free Hobby Tier)
 
-Verbatim Lab includes `vercel.json` and a pre-bundled ESM Express handler (`api/index.js`, built automatically by `npm run build`) so the Vite frontend deploys to Vercel's CDN while `/api/*` runs as a Node.js 22 Serverless Function (`maxDuration: 60s`):
+Verbatim Lab includes `vercel.json` and a self-contained TypeScript Express handler (`api/index.ts`) with zero relative imports so the Vite frontend deploys to Vercel's CDN while `/api/*` runs as a Node.js 22 Serverless Function (`maxDuration: 60s`):
 
 1. Push this repository to a public GitHub repo.
 2. In **Vercel → Add New Project**, import your GitHub repository (Vercel auto-detects `vercel.json`, `buildCommand: npm run build`, and `outputDirectory: dist`).
