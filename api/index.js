@@ -13,6 +13,7 @@ const EMBEDDING_DIMENSIONS = 768;
 const EMBEDDING_MODEL = 'gemini-embedding-2';
 const RERANK_MODEL = 'gemini-decision-1';
 const ANSWER_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_ANSWER_MODEL = 'gemini-3.1-flash-lite';
 const FIREBASE_PROJECT_ID =
   process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0828824074';
 const FIREBASE_CERTS_URL =
@@ -528,6 +529,39 @@ function l2Normalize(vec) {
   return vec.map((v) => v / norm);
 }
 
+function isTransientGeminiError(error) {
+  const status = error?.status ?? error?.code;
+  const msg = String(error?.message || '');
+  return (
+    status === 503 ||
+    status === 429 ||
+    status === 500 ||
+    msg.includes('"code":503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
+async function withTransientRetry(fn, maxAttempts = 3, baseDelayMs = 650) {
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (!isTransientGeminiError(error) || attempt === maxAttempts) {
+        throw error;
+      }
+      const jitter = Math.floor(Math.random() * 250);
+      const delayMs = baseDelayMs * Math.pow(2, attempt - 1) + jitter;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 async function embedTexts(texts, taskType) {
   if (texts.length === 0) return [];
   const ai = getAiClient();
@@ -536,14 +570,16 @@ async function embedTexts(texts, taskType) {
 
   for (let i = 0; i < texts.length; i += batchSize) {
     const batch = texts.slice(i, i + batchSize);
-    const result = await ai.models.embedContent({
-      model: EMBEDDING_MODEL,
-      contents: batch,
-      config: {
-        outputDimensionality: EMBEDDING_DIMENSIONS,
-        taskType,
-      },
-    });
+    const result = await withTransientRetry(() =>
+      ai.models.embedContent({
+        model: EMBEDDING_MODEL,
+        contents: batch,
+        config: {
+          outputDimensionality: EMBEDDING_DIMENSIONS,
+          taskType,
+        },
+      })
+    );
 
     const returned = result.embeddings ?? [];
     if (returned.length === batch.length) {
@@ -557,14 +593,16 @@ async function embedTexts(texts, taskType) {
       }
     } else {
       for (const item of batch) {
-        const single = await ai.models.embedContent({
-          model: EMBEDDING_MODEL,
-          contents: item,
-          config: {
-            outputDimensionality: EMBEDDING_DIMENSIONS,
-            taskType,
-          },
-        });
+        const single = await withTransientRetry(() =>
+          ai.models.embedContent({
+            model: EMBEDDING_MODEL,
+            contents: item,
+            config: {
+              outputDimensionality: EMBEDDING_DIMENSIONS,
+              taskType,
+            },
+          })
+        );
         const values = single.embeddings?.[0]?.values;
         if (!values || values.length !== EMBEDDING_DIMENSIONS) {
           throw new Error('Failed to generate valid 768-dimensional embedding vector.');
@@ -615,11 +653,13 @@ async function rerankCandidates(query, candidates, rerankTopN, minRerankScore) {
     };
   }
 
-  const response = await decisionsAi.decisions.create({
-    model: RERANK_MODEL,
-    input: inputBlocks,
-    questions,
-  });
+  const response = await withTransientRetry(() =>
+    decisionsAi.decisions.create({
+      model: RERANK_MODEL,
+      input: inputBlocks,
+      questions,
+    })
+  );
 
   if (!response.answers) {
     throw new Error('Reranker returned no scores for the retrieved passages.');
@@ -695,44 +735,80 @@ async function generateGroundedAnswer(query, contextChunks) {
     '4. Keep answers clear, direct, and well-structured (2 to 5 concise sentences or crisp bullet points when listing multiple facts).',
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: ANSWER_MODEL,
-    contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.LOW,
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      answer: {
+        type: Type.STRING,
+        description:
+          'The grounded answer with inline bracket citations like [1], [2], or a clear no-answer explanation if evidence is insufficient.',
       },
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          answer: {
-            type: Type.STRING,
-            description:
-              'The grounded answer with inline bracket citations like [1], [2], or a clear no-answer explanation if evidence is insufficient.',
-          },
-          grounded: {
-            type: Type.BOOLEAN,
-            description:
-              'True if the provided snippets sufficiently answer the question; false if the corpus lacks the answer.',
-          },
-          citedIndices: {
-            type: Type.ARRAY,
-            items: { type: Type.INTEGER },
-            description:
-              '1-based citation numbers actually used in the answer (empty array when grounded is false).',
-          },
-          noAnswerReason: {
-            type: Type.STRING,
-            description:
-              'Short explanation when grounded is false; empty string when grounded is true.',
-          },
-        },
-        required: ['answer', 'grounded', 'citedIndices'],
+      grounded: {
+        type: Type.BOOLEAN,
+        description:
+          'True if the provided snippets sufficiently answer the question; false if the corpus lacks the answer.',
+      },
+      citedIndices: {
+        type: Type.ARRAY,
+        items: { type: Type.INTEGER },
+        description:
+          '1-based citation numbers actually used in the answer (empty array when grounded is false).',
+      },
+      noAnswerReason: {
+        type: Type.STRING,
+        description:
+          'Short explanation when grounded is false; empty string when grounded is true.',
       },
     },
-  });
+    required: ['answer', 'grounded', 'citedIndices'],
+  };
+
+  let modelUsed = ANSWER_MODEL;
+  let response;
+  try {
+    response = await withTransientRetry(
+      () =>
+        ai.models.generateContent({
+          model: ANSWER_MODEL,
+          contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.LOW,
+            },
+            responseSchema,
+          },
+        }),
+      2,
+      700
+    );
+  } catch (primaryErr) {
+    if (!isTransientGeminiError(primaryErr)) {
+      throw primaryErr;
+    }
+    console.warn(
+      `Primary model ${ANSWER_MODEL} unavailable (${primaryErr?.message || primaryErr}); falling back to ${FALLBACK_ANSWER_MODEL}.`
+    );
+    modelUsed = FALLBACK_ANSWER_MODEL;
+    response = await withTransientRetry(
+      () =>
+        ai.models.generateContent({
+          model: FALLBACK_ANSWER_MODEL,
+          contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.LOW,
+            },
+            responseSchema,
+          },
+        }),
+      2,
+      700
+    );
+  }
 
   const rawJson = (response.text ?? '{}').trim();
   let parsed;
@@ -779,6 +855,7 @@ async function generateGroundedAnswer(query, contextChunks) {
         : undefined,
     inputTokens,
     outputTokens,
+    modelUsed,
   };
 }
 
@@ -830,18 +907,34 @@ async function verifyAnswerClaims(answer, contextChunks) {
     };
   }
 
-  const response = await decisionsAi.decisions.create({
-    model: RERANK_MODEL,
-    input: [
-      {
-        type: 'text',
-        text: `Evidence Passages:\n${evidenceBlock}\n\nClaims to Verify:\n${claimsBlock}`,
-      },
-    ],
-    questions,
-  });
+  let response;
+  try {
+    response = await withTransientRetry(
+      () =>
+        decisionsAi.decisions.create({
+          model: RERANK_MODEL,
+          input: [
+            {
+              type: 'text',
+              text: `Evidence Passages:\n${evidenceBlock}\n\nClaims to Verify:\n${claimsBlock}`,
+            },
+          ],
+          questions,
+        }),
+      2,
+      650
+    );
+  } catch (verifyErr) {
+    if (isTransientGeminiError(verifyErr)) {
+      console.warn(
+        `Claim verifier temporarily unavailable (${verifyErr?.message || verifyErr}); returning grounded answer without audit.`
+      );
+      return { audit: null, verifyInputTokens: 0 };
+    }
+    throw verifyErr;
+  }
 
-  if (!response.answers) {
+  if (!response?.answers) {
     return { audit: null, verifyInputTokens: 0 };
   }
 
@@ -982,6 +1075,19 @@ function formatApiError(error, fallbackMessage) {
       status: 429,
       message:
         'Gemini API rate limit reached. Wait a moment and retry, or check your API quota.',
+    };
+  }
+
+  if (
+    rawMessage.includes('UNAVAILABLE') ||
+    rawMessage.includes('high demand') ||
+    rawMessage.includes('"code":503') ||
+    error?.status === 503
+  ) {
+    return {
+      status: 503,
+      message:
+        'Gemini is experiencing a brief high-demand spike (503). Automatic retries were attempted—please try again in a few seconds.',
     };
   }
 
@@ -1253,6 +1359,7 @@ export function createApiApp() {
       let verifyMs = 0;
       let verifyInputTokens = 0;
       let faithfulness = null;
+      let llmModelUsed = ANSWER_MODEL;
 
       if (selectedContext.length === 0) {
         grounded = false;
@@ -1271,6 +1378,7 @@ export function createApiApp() {
         noAnswerReason = synth.noAnswerReason;
         llmInputTokens = synth.inputTokens;
         llmOutputTokens = synth.outputTokens;
+        llmModelUsed = synth.modelUsed || ANSWER_MODEL;
 
         if (grounded && verifyClaims !== false) {
           const verification = await verifyAnswerClaims(answer, selectedContext);
@@ -1344,7 +1452,7 @@ export function createApiApp() {
           minRerankScore: safeCutoff,
           embeddingModel: EMBEDDING_MODEL,
           rerankModel: RERANK_MODEL,
-          llmModel: ANSWER_MODEL,
+          llmModel: llmModelUsed,
         },
       });
     } catch (error) {
