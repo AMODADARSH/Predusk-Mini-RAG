@@ -247,7 +247,7 @@ service cloud.firestore {
       allow delete: if false;
 
       match /documents/{documentId} {
-        allow get: if isOwner(userId) && isValidSha256(documentId) && existing().ownerId == request.auth.uid;
+        allow get: if isOwner(userId) && isValidSha256(documentId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isOwner(userId) &&
           isValidSha256(documentId) &&
@@ -275,7 +275,7 @@ service cloud.firestore {
       }
 
       match /chunks/{chunkId} {
-        allow get: if isOwner(userId) && isValidId(chunkId) && existing().ownerId == request.auth.uid;
+        allow get: if isOwner(userId) && isValidId(chunkId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isOwner(userId) &&
           isValidId(chunkId) &&
@@ -287,7 +287,7 @@ service cloud.firestore {
       }
 
       match /queryLogs/{logId} {
-        allow get: if isOwner(userId) && isValidId(logId) && existing().ownerId == request.auth.uid;
+        allow get: if isOwner(userId) && isValidId(logId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isOwner(userId) &&
           isValidId(logId) &&

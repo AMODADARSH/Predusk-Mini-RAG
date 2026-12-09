@@ -111,7 +111,7 @@ Verbatim Lab includes a built-in **Evaluation Suite** tab that seeds the 3-docum
 
 ## Deploying to Vercel (Recommended — Free Hobby Tier)
 
-Verbatim Lab includes `vercel.json` and a pre-bundled ESM Express handler (`api/index.mjs`, built automatically by `npm run build`) so the Vite frontend deploys to Vercel's CDN while `/api/*` runs as a Node.js 22 Serverless Function (`maxDuration: 60s`):
+Verbatim Lab includes `vercel.json` and a pre-bundled ESM Express handler (`api/index.js`, built automatically by `npm run build`) so the Vite frontend deploys to Vercel's CDN while `/api/*` runs as a Node.js 22 Serverless Function (`maxDuration: 60s`):
 
 1. Push this repository to a public GitHub repo.
 2. In **Vercel → Add New Project**, import your GitHub repository (Vercel auto-detects `vercel.json`, `buildCommand: npm run build`, and `outputDirectory: dist`).
