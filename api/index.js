@@ -14,6 +14,9 @@ const EMBEDDING_MODEL = 'gemini-embedding-2';
 const RERANK_MODEL = 'gemini-decision-1';
 const ANSWER_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_ANSWER_MODEL = 'gemini-3.1-flash-lite';
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const GROQ_FAST_MODEL = process.env.GROQ_FAST_MODEL || 'llama-3.1-8b-instant';
 const FIREBASE_PROJECT_ID =
   process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0828824074';
 const FIREBASE_CERTS_URL =
@@ -562,6 +565,85 @@ async function withTransientRetry(fn, maxAttempts = 3, baseDelayMs = 650) {
   throw lastError;
 }
 
+function getGroqApiKey() {
+  const key = process.env.GROQ_API_KEY?.trim();
+  return key || null;
+}
+
+async function callGroqJson({
+  systemPrompt,
+  userPrompt,
+  temperature = 0.1,
+  models = [GROQ_MODEL, GROQ_FAST_MODEL],
+}) {
+  const groqKey = getGroqApiKey();
+  if (!groqKey) {
+    throw new Error('GROQ_API_KEY is not configured.');
+  }
+
+  const candidateModels = Array.from(new Set(models.filter(Boolean)));
+  let lastError;
+
+  for (let idx = 0; idx < candidateModels.length; idx++) {
+    const model = candidateModels[idx];
+    const res = await fetch(GROQ_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        temperature,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const err = new Error(
+        `Groq API error (${res.status} on ${model}): ${errText || res.statusText}`
+      );
+      err.status = res.status;
+      lastError = err;
+      const shouldCascade =
+        (res.status === 429 || res.status === 503 || res.status === 500 || res.status === 404) &&
+        idx + 1 < candidateModels.length;
+      if (shouldCascade) {
+        console.warn(
+          `Groq model ${model} returned ${res.status}; cascading to ${candidateModels[idx + 1]}.`
+        );
+        continue;
+      }
+      throw err;
+    }
+
+    const data = await res.json();
+    const content = (data?.choices?.[0]?.message?.content ?? '{}').trim();
+    let parsed;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      throw new Error(`Groq model ${model} returned malformed JSON.`);
+    }
+
+    return {
+      parsed,
+      inputTokens:
+        data?.usage?.prompt_tokens ??
+        Math.ceil((systemPrompt.length + userPrompt.length) / 4),
+      outputTokens: data?.usage?.completion_tokens ?? Math.ceil(content.length / 4),
+      modelLabel: `groq/${model}`,
+    };
+  }
+
+  throw lastError || new Error('Groq fallback failed.');
+}
+
 async function embedTexts(texts, taskType) {
   if (texts.length === 0) return [];
   const ai = getAiClient();
@@ -625,7 +707,7 @@ const RELEVANCE_RUBRIC = [
 
 async function rerankCandidates(query, candidates, rerankTopN, minRerankScore) {
   if (candidates.length === 0) {
-    return { reranked: [], rerankInputTokens: 0 };
+    return { reranked: [], rerankInputTokens: 0, rerankModelUsed: RERANK_MODEL };
   }
 
   const decisionsAi = getDecisionsClient();
@@ -653,37 +735,90 @@ async function rerankCandidates(query, candidates, rerankTopN, minRerankScore) {
     };
   }
 
-  const response = await withTransientRetry(() =>
-    decisionsAi.decisions.create({
-      model: RERANK_MODEL,
-      input: inputBlocks,
-      questions,
-    })
-  );
-
-  if (!response.answers) {
-    throw new Error('Reranker returned no scores for the retrieved passages.');
-  }
-
   const maxRubricIndex = RELEVANCE_RUBRIC.length - 1;
-  const scored = candidates.map((chunk, idx) => {
-    const ans = response.answers?.[`chunk_${idx}`];
-    const normalizedScore =
-      ans && ans.type === 'score'
-        ? Math.max(0, Math.min(1, ans.score / maxRubricIndex))
-        : 0;
-    const confidence = ans && ans.type === 'score' ? ans.confidence : 0;
+  let scored;
+  let rerankInputTokens = Math.ceil((query.length + passagesText.length) / 4);
+  let rerankModelUsed = RERANK_MODEL;
 
-    return {
-      ...chunk,
-      rerankScore: Number(normalizedScore.toFixed(4)),
-      rerankConfidence: Number(confidence.toFixed(4)),
-      rerankRank: 0,
-      rankDelta: 0,
-      selectedForContext: false,
-      citationIndex: null,
-    };
-  });
+  try {
+    const response = await withTransientRetry(
+      () =>
+        decisionsAi.decisions.create({
+          model: RERANK_MODEL,
+          input: inputBlocks,
+          questions,
+        }),
+      2,
+      650
+    );
+
+    if (!response.answers) {
+      throw new Error('Reranker returned no scores for the retrieved passages.');
+    }
+
+    scored = candidates.map((chunk, idx) => {
+      const ans = response.answers?.[`chunk_${idx}`];
+      const normalizedScore =
+        ans && ans.type === 'score'
+          ? Math.max(0, Math.min(1, ans.score / maxRubricIndex))
+          : 0;
+      const confidence = ans && ans.type === 'score' ? ans.confidence : 0;
+
+      return {
+        ...chunk,
+        rerankScore: Number(normalizedScore.toFixed(4)),
+        rerankConfidence: Number(confidence.toFixed(4)),
+        rerankRank: 0,
+        rankDelta: 0,
+        selectedForContext: false,
+        citationIndex: null,
+      };
+    });
+
+    rerankInputTokens =
+      response.usage?.total_input_tokens ?? rerankInputTokens;
+  } catch (primaryErr) {
+    if (!isTransientGeminiError(primaryErr) || !getGroqApiKey()) {
+      throw primaryErr;
+    }
+    console.warn(
+      `Primary reranker ${RERANK_MODEL} unavailable (${primaryErr?.message || primaryErr}); falling back to Groq (${GROQ_MODEL}).`
+    );
+
+    const rubricDesc = RELEVANCE_RUBRIC.map((r, i) => `${i}: ${r}`).join('\n');
+    const groqRes = await callGroqJson({
+      temperature: 0,
+      systemPrompt: [
+        'You are a strict RAG relevance reranker.',
+        'Score every candidate passage [CANDIDATE_0]..[CANDIDATE_N] on a 0 to 4 scale using this rubric:',
+        rubricDesc,
+        'Return ONLY a valid JSON object of the exact form:',
+        '{ "scores": { "0": 3.5, "1": 0.5 } }',
+        'where keys are candidate indices as strings and values are numbers between 0 and 4.',
+      ].join('\n'),
+      userPrompt: `User Query:\n${query}\n\nRetrieved Passages:\n${passagesText}`,
+    });
+
+    const scoresMap = groqRes.parsed?.scores ?? {};
+    rerankModelUsed = groqRes.modelLabel;
+    rerankInputTokens = groqRes.inputTokens;
+
+    scored = candidates.map((chunk, idx) => {
+      const raw = Number(scoresMap[String(idx)] ?? scoresMap[`chunk_${idx}`] ?? 0);
+      const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(maxRubricIndex, raw)) : 0;
+      const normalizedScore = clamped / maxRubricIndex;
+
+      return {
+        ...chunk,
+        rerankScore: Number(normalizedScore.toFixed(4)),
+        rerankConfidence: 0.85,
+        rerankRank: 0,
+        rankDelta: 0,
+        selectedForContext: false,
+        citationIndex: null,
+      };
+    });
+  }
 
   scored.sort((a, b) => {
     if (b.rerankScore !== a.rerankScore) {
@@ -705,13 +840,10 @@ async function rerankCandidates(query, candidates, rerankTopN, minRerankScore) {
     }
   }
 
-  const rerankInputTokens =
-    response.usage?.total_input_tokens ??
-    Math.ceil((query.length + passagesText.length) / 4);
-
   return {
     reranked: scored,
     rerankInputTokens,
+    rerankModelUsed,
   };
 }
 
@@ -764,58 +896,90 @@ async function generateGroundedAnswer(query, contextChunks) {
   };
 
   let modelUsed = ANSWER_MODEL;
-  let response;
+  let parsed;
+  let inputTokens = Math.ceil(
+    (contextBlock.length + query.length + systemInstruction.length) / 4
+  );
+  let outputTokens = 0;
+
   try {
-    response = await withTransientRetry(
-      () =>
-        ai.models.generateContent({
-          model: ANSWER_MODEL,
-          contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
+    let response;
+    try {
+      response = await withTransientRetry(
+        () =>
+          ai.models.generateContent({
+            model: ANSWER_MODEL,
+            contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              thinkingConfig: {
+                thinkingLevel: ThinkingLevel.LOW,
+              },
+              responseSchema,
             },
-            responseSchema,
-          },
-        }),
-      2,
-      700
-    );
-  } catch (primaryErr) {
-    if (!isTransientGeminiError(primaryErr)) {
-      throw primaryErr;
+          }),
+        2,
+        700
+      );
+    } catch (primaryErr) {
+      if (!isTransientGeminiError(primaryErr)) {
+        throw primaryErr;
+      }
+      console.warn(
+        `Primary model ${ANSWER_MODEL} unavailable (${primaryErr?.message || primaryErr}); falling back to ${FALLBACK_ANSWER_MODEL}.`
+      );
+      modelUsed = FALLBACK_ANSWER_MODEL;
+      response = await withTransientRetry(
+        () =>
+          ai.models.generateContent({
+            model: FALLBACK_ANSWER_MODEL,
+            contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              thinkingConfig: {
+                thinkingLevel: ThinkingLevel.LOW,
+              },
+              responseSchema,
+            },
+          }),
+        2,
+        700
+      );
+    }
+
+    const rawJson = (response.text ?? '{}').trim();
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      throw new Error('The language model returned malformed JSON while synthesizing the answer.');
+    }
+
+    inputTokens = response.usageMetadata?.promptTokenCount ?? inputTokens;
+    outputTokens = response.usageMetadata?.candidatesTokenCount ?? 0;
+  } catch (geminiErr) {
+    if (!isTransientGeminiError(geminiErr) || !getGroqApiKey()) {
+      throw geminiErr;
     }
     console.warn(
-      `Primary model ${ANSWER_MODEL} unavailable (${primaryErr?.message || primaryErr}); falling back to ${FALLBACK_ANSWER_MODEL}.`
+      `Gemini answer models unavailable (${geminiErr?.message || geminiErr}); falling back to Groq (${GROQ_MODEL}).`
     );
-    modelUsed = FALLBACK_ANSWER_MODEL;
-    response = await withTransientRetry(
-      () =>
-        ai.models.generateContent({
-          model: FALLBACK_ANSWER_MODEL,
-          contents: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
-            },
-            responseSchema,
-          },
-        }),
-      2,
-      700
-    );
-  }
 
-  const rawJson = (response.text ?? '{}').trim();
-  let parsed;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    throw new Error('The language model returned malformed JSON while synthesizing the answer.');
+    const groqRes = await callGroqJson({
+      temperature: 0.1,
+      systemPrompt: [
+        systemInstruction,
+        'Return ONLY a valid JSON object matching this exact schema:',
+        '{ "answer": string, "grounded": boolean, "citedIndices": number[], "noAnswerReason": string }',
+      ].join('\n'),
+      userPrompt: `Context Snippets:\n${contextBlock}\n\nQuestion:\n${query}`,
+    });
+
+    parsed = groqRes.parsed;
+    inputTokens = groqRes.inputTokens;
+    outputTokens = groqRes.outputTokens;
+    modelUsed = groqRes.modelLabel;
   }
 
   const validIndices = new Set(
@@ -825,24 +989,22 @@ async function generateGroundedAnswer(query, contextChunks) {
   );
 
   const answerText =
-    (parsed.answer ?? '').trim() ||
+    (parsed?.answer ?? '').trim() ||
     'No answer could be generated from the indexed context.';
-  const isGrounded = Boolean(parsed.grounded);
+  const isGrounded = Boolean(parsed?.grounded);
 
   const inlineMatches = Array.from(answerText.matchAll(/\[(\d+)\]/g)).map((m) =>
     Number(m[1])
   );
   const combinedCitations = Array.from(
-    new Set([...(parsed.citedIndices ?? []), ...inlineMatches])
+    new Set([...(Array.isArray(parsed?.citedIndices) ? parsed.citedIndices : []), ...inlineMatches])
   )
     .filter((n) => validIndices.has(n))
     .sort((a, b) => a - b);
 
-  const inputTokens =
-    response.usageMetadata?.promptTokenCount ??
-    Math.ceil((contextBlock.length + query.length + systemInstruction.length) / 4);
-  const outputTokens =
-    response.usageMetadata?.candidatesTokenCount ?? Math.ceil(answerText.length / 4);
+  if (!outputTokens) {
+    outputTokens = Math.ceil(answerText.length / 4);
+  }
 
   return {
     answer: answerText,
@@ -850,7 +1012,7 @@ async function generateGroundedAnswer(query, contextChunks) {
     citedIndices: isGrounded ? combinedCitations : [],
     noAnswerReason:
       !isGrounded || combinedCitations.length === 0
-        ? parsed.noAnswerReason ||
+        ? parsed?.noAnswerReason ||
           'The indexed snippets did not contain sufficient evidence to substantiate an answer.'
         : undefined,
     inputTokens,
@@ -907,9 +1069,17 @@ async function verifyAnswerClaims(answer, contextChunks) {
     };
   }
 
-  let response;
+  const validIndices = new Set(
+    contextChunks
+      .map((c) => c.citationIndex)
+      .filter((n) => typeof n === 'number')
+  );
+
+  let claimScores = null;
+  let verifyInputTokens = Math.ceil((evidenceBlock.length + claimsBlock.length) / 4);
+
   try {
-    response = await withTransientRetry(
+    const response = await withTransientRetry(
       () =>
         decisionsAi.decisions.create({
           model: RERANK_MODEL,
@@ -924,30 +1094,67 @@ async function verifyAnswerClaims(answer, contextChunks) {
       2,
       650
     );
+
+    if (response?.answers) {
+      claimScores = claims.map((_claim, idx) => {
+        const ans = response.answers?.[`claim_${idx}`];
+        return {
+          prob: ans && ans.type === 'noul' ? ans.noul : 0,
+          confidence: ans && ans.type === 'noul' ? ans.confidence : 0,
+        };
+      });
+      verifyInputTokens = response.usage?.total_input_tokens ?? verifyInputTokens;
+    }
   } catch (verifyErr) {
-    if (isTransientGeminiError(verifyErr)) {
+    if (!isTransientGeminiError(verifyErr)) {
+      throw verifyErr;
+    }
+
+    if (getGroqApiKey()) {
+      try {
+        console.warn(
+          `Claim verifier ${RERANK_MODEL} unavailable (${verifyErr?.message || verifyErr}); falling back to Groq (${GROQ_FAST_MODEL} -> ${GROQ_MODEL}).`
+        );
+        const groqRes = await callGroqJson({
+          temperature: 0,
+          models: [GROQ_FAST_MODEL, GROQ_MODEL],
+          systemPrompt: [
+            'You are a strict NLI faithfulness auditor.',
+            'For each claim CLAIM_0..CLAIM_N, judge whether every factual assertion and number is strictly entailed by the Evidence Passages.',
+            'Return ONLY a valid JSON object of the exact form:',
+            '{ "claims": { "0": 0.95, "1": 0.20 } }',
+            'where values are entailment probabilities between 0.0 and 1.0.',
+          ].join('\n'),
+          userPrompt: `Evidence Passages:\n${evidenceBlock}\n\nClaims to Verify:\n${claimsBlock}`,
+        });
+
+        const map = groqRes.parsed?.claims ?? {};
+        verifyInputTokens = groqRes.inputTokens;
+        claimScores = claims.map((_claim, idx) => {
+          const raw = Number(map[String(idx)] ?? map[`claim_${idx}`] ?? 0);
+          const prob = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+          return { prob, confidence: 0.85 };
+        });
+      } catch (groqVerifyErr) {
+        console.warn(
+          `Groq claim verifier fallback failed (${groqVerifyErr?.message || groqVerifyErr}); returning grounded answer without audit.`
+        );
+        return { audit: null, verifyInputTokens: 0 };
+      }
+    } else {
       console.warn(
         `Claim verifier temporarily unavailable (${verifyErr?.message || verifyErr}); returning grounded answer without audit.`
       );
       return { audit: null, verifyInputTokens: 0 };
     }
-    throw verifyErr;
   }
 
-  if (!response?.answers) {
+  if (!claimScores) {
     return { audit: null, verifyInputTokens: 0 };
   }
 
-  const validIndices = new Set(
-    contextChunks
-      .map((c) => c.citationIndex)
-      .filter((n) => typeof n === 'number')
-  );
-
   const verifiedClaims = claims.map((claim, idx) => {
-    const ans = response.answers?.[`claim_${idx}`];
-    const prob = ans && ans.type === 'noul' ? ans.noul : 0;
-    const confidence = ans && ans.type === 'noul' ? ans.confidence : 0;
+    const { prob, confidence } = claimScores[idx];
     const verdict =
       prob >= 0.72 ? 'verified' : prob >= 0.45 ? 'partial' : 'unsupported';
 
@@ -972,10 +1179,6 @@ async function verifyAnswerClaims(answer, contextChunks) {
   const overallScore =
     verifiedClaims.reduce((acc, c) => acc + c.entailedProbability, 0) /
     Math.max(1, verifiedClaims.length);
-
-  const verifyInputTokens =
-    response.usage?.total_input_tokens ??
-    Math.ceil((evidenceBlock.length + claimsBlock.length) / 4);
 
   return {
     verifyInputTokens,
@@ -1179,6 +1382,11 @@ export function createApiApp() {
       service: 'verbatim-lab',
       vectorStore: 'firebase-firestore',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      groqFallbackConfigured: Boolean(getGroqApiKey()),
+      groqModels: {
+        primary: GROQ_MODEL,
+        fast: GROQ_FAST_MODEL,
+      },
       timestamp: new Date().toISOString(),
     });
   });
@@ -1339,7 +1547,7 @@ export function createApiApp() {
       const safeAlpha = Math.min(1, Math.max(0.2, Number(hybridAlpha) || 0.65));
 
       const rerankStart = Date.now();
-      const { reranked, rerankInputTokens } = await rerankCandidates(
+      const { reranked, rerankInputTokens, rerankModelUsed } = await rerankCandidates(
         queryStr,
         safeCandidates,
         safeTopN,
@@ -1451,7 +1659,7 @@ export function createApiApp() {
           rerankTopN: safeTopN,
           minRerankScore: safeCutoff,
           embeddingModel: EMBEDDING_MODEL,
-          rerankModel: RERANK_MODEL,
+          rerankModel: rerankModelUsed || RERANK_MODEL,
           llmModel: llmModelUsed,
         },
       });

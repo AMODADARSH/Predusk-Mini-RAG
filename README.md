@@ -117,6 +117,7 @@ Verbatim Lab includes `vercel.json` and a self-contained pure Node.js 22 ESM Exp
 2. In **Vercel → Add New Project**, import your GitHub repository (Vercel auto-detects `vercel.json`, `buildCommand: npm run build`, and `outputDirectory: dist`).
 3. Under **Project Settings → Environment Variables**, add:
    - `GEMINI_API_KEY` = your Google AI Studio Gemini API key
+   - *(Optional, recommended for zero-downtime fallback)* `GROQ_API_KEY` = your Groq API key (automatically used for reranking, grounded synthesis, and claim verification with `llama-3.3-70b-versatile` whenever Gemini returns a temporary `503`/`429` spike)
 4. Click **Deploy**.
 5. *(For optional Google account linking)* Add your `*.vercel.app` domain under **Firebase Console → Authentication → Settings → Authorized domains**.
 
