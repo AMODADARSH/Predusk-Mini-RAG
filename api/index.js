@@ -1,15 +1,12 @@
-import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import express, { type Express, type Request, type Response, type NextFunction } from 'express';
+import express from 'express';
 import multer from 'multer';
-import { initializeApp, getApps } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 // ============================================================================
-// Shared Types & Constants (inlined so api/index.ts has zero relative imports
-// for rock-solid ESM execution on Vercel Node.js 22 Serverless Functions)
+// Constants (Pure Node.js 22 ESM — zero TypeScript compilation or relative
+// imports needed for Vercel Serverless Functions)
 // ============================================================================
 
 const EMBEDDING_DIMENSIONS = 768;
@@ -18,150 +15,14 @@ const RERANK_MODEL = 'gemini-decision-1';
 const ANSWER_MODEL = 'gemini-4-hydrogen';
 const FIREBASE_PROJECT_ID =
   process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0828824074';
-
-type SourceType = 'paste' | 'txt' | 'md' | 'pdf' | 'sample';
-type RetrievalMode = 'hybrid' | 'dense';
-
-interface TextChunk {
-  content: string;
-  section: string;
-  position: number;
-  charStart: number;
-  charEnd: number;
-  tokenCount: number;
-}
-
-interface PreparedChunkPayload extends TextChunk {
-  embedding: number[];
-}
-
-interface PreparedIngestPayload {
-  title: string;
-  source: string;
-  sourceType: SourceType;
-  contentHash: string;
-  chunkSize: number;
-  chunkOverlap: number;
-  totalTokens: number;
-  chunks: PreparedChunkPayload[];
-  embedLatencyMs: number;
-}
-
-interface RetrievedChunk {
-  chunkId: string;
-  documentId: string;
-  title: string;
-  source: string;
-  section: string;
-  position: number;
-  tokenCount: number;
-  content: string;
-  cosineSimilarity: number;
-  bm25Score: number;
-  rrfScore: number;
-  mmrScore: number;
-  initialVectorRank: number;
-  bm25Rank: number | null;
-  mmrRank: number;
-}
-
-interface RerankedChunk extends RetrievedChunk {
-  rerankScore: number;
-  rerankConfidence: number;
-  rerankRank: number;
-  rankDelta: number;
-  selectedForContext: boolean;
-  citationIndex: number | null;
-}
-
-interface CitationSource {
-  citationIndex: number;
-  chunkId: string;
-  documentId: string;
-  title: string;
-  source: string;
-  section: string;
-  position: number;
-  tokenCount: number;
-  content: string;
-  cosineSimilarity: number;
-  bm25Score: number;
-  rerankScore: number;
-  citedInAnswer: boolean;
-}
-
-interface ClaimVerification {
-  index: number;
-  claim: string;
-  entailedProbability: number;
-  confidence: number;
-  verdict: 'verified' | 'partial' | 'unsupported';
-  citedIndices: number[];
-}
-
-interface FaithfulnessAudit {
-  overallScore: number;
-  verifiedCount: number;
-  partialCount: number;
-  unsupportedCount: number;
-  verifyMs: number;
-  claims: ClaimVerification[];
-}
-
-interface RAGQueryResponse {
-  query: string;
-  answer: string;
-  grounded: boolean;
-  noAnswerReason?: string;
-  citedIndices: number[];
-  sources: CitationSource[];
-  retrievedChunks: RetrievedChunk[];
-  rerankedChunks: RerankedChunk[];
-  faithfulness: FaithfulnessAudit | null;
-  timings: {
-    embedMs: number;
-    retrieveAndMmrMs: number;
-    rerankMs: number;
-    generateMs: number;
-    verifyMs: number;
-    totalMs: number;
-  };
-  usage: {
-    embeddingTokens: number;
-    rerankInputTokens: number;
-    verifyInputTokens: number;
-    llmInputTokens: number;
-    llmOutputTokens: number;
-    totalTokens: number;
-    estimatedCostUsd: number;
-    pricingNote: string;
-  };
-  settingsUsed: {
-    retrievalMode: RetrievalMode;
-    hybridAlpha: number;
-    topK: number;
-    mmrLambda: number;
-    rerankTopN: number;
-    minRerankScore: number;
-    embeddingModel: string;
-    rerankModel: string;
-    llmModel: string;
-  };
-}
-
-interface AuthRequest extends Request {
-  user?: DecodedIdToken;
-}
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
 // ============================================================================
 // Bundled 3-Document Technical Sample Corpus (for 1-Click Seeding)
 // ============================================================================
 
-const SAMPLE_CORPUS_DOCUMENTS: Array<{
-  title: string;
-  source: string;
-  content: string;
-}> = [
+const SAMPLE_CORPUS_DOCUMENTS = [
   {
     title: 'Production RAG Architecture & Vector Indexing Handbook',
     source: 'rag-architecture-guide.md',
@@ -228,21 +89,101 @@ All model API keys and database credentials must remain strictly server-side beh
 ];
 
 // ============================================================================
-// Firebase Admin Auth Verification (zero service account JSON needed)
+// Zero-Dependency Cryptographic Firebase RS256 ID Token Verifier (node:crypto)
 // ============================================================================
 
-const adminApp =
-  getApps().length > 0
-    ? getApps()[0]
-    : initializeApp({ projectId: FIREBASE_PROJECT_ID });
+let cachedPublicCerts = null;
+let certsExpiresAtMs = 0;
 
-const adminAuth = getAuth(adminApp);
+async function getFirebasePublicCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedPublicCerts && now < certsExpiresAtMs) {
+    return cachedPublicCerts;
+  }
 
-const requireAuth = async (
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-) => {
+  const res = await fetch(FIREBASE_CERTS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Firebase public certificates (${res.status}).`);
+  }
+
+  const certs = await res.json();
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+
+  cachedPublicCerts = certs;
+  certsExpiresAtMs = now + Math.max(60, maxAgeSec) * 1000;
+  return certs;
+}
+
+function decodeBase64UrlJson(segment) {
+  const raw = Buffer.from(segment, 'base64url').toString('utf8');
+  return JSON.parse(raw);
+}
+
+async function verifyFirebaseIdToken(token) {
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((p) => !p)) {
+    throw new Error('Malformed JWT.');
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const payload = decodeBase64UrlJson(payloadB64);
+
+  if (header?.alg !== 'RS256' || typeof header?.kid !== 'string' || !header.kid) {
+    throw new Error('Invalid JWT header.');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+
+  if (typeof payload?.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Firebase ID token has expired.');
+  }
+  if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token iat is in the future.');
+  }
+  if (typeof payload?.auth_time !== 'number' || payload.auth_time > nowSec + 300) {
+    throw new Error('Firebase ID token auth_time is invalid.');
+  }
+  if (payload?.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error('Firebase ID token audience mismatch.');
+  }
+  if (payload?.iss !== expectedIssuer) {
+    throw new Error('Firebase ID token issuer mismatch.');
+  }
+  if (typeof payload?.sub !== 'string' || payload.sub.length === 0 || payload.sub.length > 128) {
+    throw new Error('Firebase ID token subject is missing.');
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs?.[header.kid];
+  if (!certPem) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs?.[header.kid];
+  }
+  if (!certPem) {
+    throw new Error('Unable to find matching Firebase signing certificate.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+
+  const sigBuffer = Buffer.from(signatureB64, 'base64url');
+  const validSignature = verifier.verify(certPem, sigBuffer);
+  if (!validSignature) {
+    throw new Error('Firebase ID token signature verification failed.');
+  }
+
+  return {
+    ...payload,
+    uid: payload.sub,
+  };
+}
+
+async function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Unauthorized: Missing sign-in token.' });
@@ -254,28 +195,28 @@ const requireAuth = async (
   }
 
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
+    const decoded = await verifyFirebaseIdToken(token);
+    req.user = decoded;
     next();
   } catch (error) {
-    console.error('Firebase ID token verification failed:', error);
+    console.error('Firebase ID token verification failed:', error?.message || error);
     return res
       .status(401)
       .json({ error: 'Unauthorized: Invalid or expired session token.' });
   }
-};
+}
 
 // ============================================================================
 // Heading-Aware Recursive Chunker (default 900 tokens, 15% overlap)
 // ============================================================================
 
-function estimateTokens(text: string): number {
+function estimateTokens(text) {
   const trimmed = text.trim();
   if (!trimmed) return 0;
   return Math.max(1, Math.ceil(trimmed.length / 4));
 }
 
-function normalizeText(raw: string): string {
+function normalizeText(raw) {
   return raw
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
@@ -285,11 +226,11 @@ function normalizeText(raw: string): string {
     .trim();
 }
 
-function computeContentHash(normalizedText: string): string {
+function computeContentHash(normalizedText) {
   return crypto.createHash('sha256').update(normalizedText, 'utf8').digest('hex');
 }
 
-function detectHeading(paragraph: string): string | null {
+function detectHeading(paragraph) {
   const firstLine = paragraph.split('\n')[0]?.trim() || '';
   const mdMatch = firstLine.match(/^#{1,4}\s+(.+)$/);
   if (mdMatch) {
@@ -306,11 +247,11 @@ function detectHeading(paragraph: string): string | null {
   return null;
 }
 
-function splitLongParagraph(text: string, maxChars: number): string[] {
+function splitLongParagraph(text, maxChars) {
   if (text.length <= maxChars) return [text];
 
   const sentences = text.split(/(?<=[.!?])\s+(?=[A-Z0-9\[(])/);
-  const pieces: string[] = [];
+  const pieces = [];
   let current = '';
 
   for (const sentence of sentences) {
@@ -350,10 +291,7 @@ function splitLongParagraph(text: string, maxChars: number): string[] {
   return pieces;
 }
 
-function chunkDocumentText(
-  rawText: string,
-  options: { chunkSizeTokens?: number; overlapPercent?: number } = {}
-): TextChunk[] {
+function chunkDocumentText(rawText, options = {}) {
   const normalized = normalizeText(rawText);
   if (!normalized) return [];
 
@@ -363,7 +301,7 @@ function chunkDocumentText(
   const maxChars = targetTokens * 4;
   const overlapChars = Math.floor(maxChars * (overlapPct / 100));
 
-  const blocks: Array<{ text: string; section: string; charStart: number; charEnd: number }> = [];
+  const blocks = [];
   const rawParagraphs = normalized.split(/\n\n+/);
   let cursor = 0;
   let currentSection = 'Introduction';
@@ -399,7 +337,7 @@ function chunkDocumentText(
     }
   }
 
-  const chunks: TextChunk[] = [];
+  const chunks = [];
   let i = 0;
 
   while (i < blocks.length) {
@@ -473,16 +411,7 @@ const ALLOWED_MIME_TYPES = new Set([
   'application/octet-stream',
 ]);
 
-async function parseUploadedFile(
-  buffer: Buffer,
-  originalName: string,
-  mimeType: string
-): Promise<{
-  text: string;
-  sourceType: SourceType;
-  safeFilename: string;
-  defaultTitle: string;
-}> {
+async function parseUploadedFile(buffer, originalName, mimeType) {
   const baseName = path.basename(originalName || 'uploaded-document.txt');
   const ext = path.extname(baseName).toLowerCase();
 
@@ -547,7 +476,7 @@ const PRICING_PER_1M = {
   llmOutput: 0.60,
 };
 
-function getApiKey(): string {
+function getApiKey() {
   const key = process.env.GEMINI_API_KEY;
   if (!key) {
     throw new Error(
@@ -557,10 +486,10 @@ function getApiKey(): string {
   return key;
 }
 
-let cachedAi: GoogleGenAI | null = null;
-let cachedDecisionsAi: GoogleGenAI | null = null;
+let cachedAi = null;
+let cachedDecisionsAi = null;
 
-function getAiClient(): GoogleGenAI {
+function getAiClient() {
   if (!cachedAi) {
     cachedAi = new GoogleGenAI({
       apiKey: getApiKey(),
@@ -574,7 +503,7 @@ function getAiClient(): GoogleGenAI {
   return cachedAi;
 }
 
-function getDecisionsClient(): GoogleGenAI {
+function getDecisionsClient() {
   if (!cachedDecisionsAi) {
     cachedDecisionsAi = new GoogleGenAI({
       apiKey: getApiKey(),
@@ -589,7 +518,7 @@ function getDecisionsClient(): GoogleGenAI {
   return cachedDecisionsAi;
 }
 
-function l2Normalize(vec: number[]): number[] {
+function l2Normalize(vec) {
   let normSq = 0;
   for (let i = 0; i < vec.length; i++) {
     normSq += vec[i] * vec[i];
@@ -599,13 +528,10 @@ function l2Normalize(vec: number[]): number[] {
   return vec.map((v) => v / norm);
 }
 
-async function embedTexts(
-  texts: string[],
-  taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY'
-): Promise<number[][]> {
+async function embedTexts(texts, taskType) {
   if (texts.length === 0) return [];
   const ai = getAiClient();
-  const vectors: number[][] = [];
+  const vectors = [];
   const batchSize = 16;
 
   for (let i = 0; i < texts.length; i += batchSize) {
@@ -659,12 +585,7 @@ const RELEVANCE_RUBRIC = [
   'Directly answers: contains specific, explicit facts that directly answer the user query.',
 ];
 
-async function rerankCandidates(
-  query: string,
-  candidates: RetrievedChunk[],
-  rerankTopN: number,
-  minRerankScore: number
-): Promise<{ reranked: RerankedChunk[]; rerankInputTokens: number }> {
+async function rerankCandidates(query, candidates, rerankTopN, minRerankScore) {
   if (candidates.length === 0) {
     return { reranked: [], rerankInputTokens: 0 };
   }
@@ -680,20 +601,12 @@ async function rerankCandidates(
 
   const inputBlocks = [
     {
-      type: 'text' as const,
+      type: 'text',
       text: `User Query:\n${query}\n\nRetrieved Passages:\n${passagesText}`,
     },
   ];
 
-  const questions: Record<
-    string,
-    {
-      type: 'score';
-      instructions: string;
-      criteria: string[];
-    }
-  > = {};
-
+  const questions = {};
   for (let i = 0; i < candidates.length; i++) {
     questions[`chunk_${i}`] = {
       type: 'score',
@@ -713,7 +626,7 @@ async function rerankCandidates(
   }
 
   const maxRubricIndex = RELEVANCE_RUBRIC.length - 1;
-  const scored: RerankedChunk[] = candidates.map((chunk, idx) => {
+  const scored = candidates.map((chunk, idx) => {
     const ans = response.answers?.[`chunk_${idx}`];
     const normalizedScore =
       ans && ans.type === 'score'
@@ -762,17 +675,7 @@ async function rerankCandidates(
   };
 }
 
-async function generateGroundedAnswer(
-  query: string,
-  contextChunks: RerankedChunk[]
-): Promise<{
-  answer: string;
-  grounded: boolean;
-  citedIndices: number[];
-  noAnswerReason?: string;
-  inputTokens: number;
-  outputTokens: number;
-}> {
+async function generateGroundedAnswer(query, contextChunks) {
   const ai = getAiClient();
 
   const contextBlock = contextChunks
@@ -832,13 +735,7 @@ async function generateGroundedAnswer(
   });
 
   const rawJson = (response.text ?? '{}').trim();
-  let parsed: {
-    answer?: string;
-    grounded?: boolean;
-    citedIndices?: number[];
-    noAnswerReason?: string;
-  };
-
+  let parsed;
   try {
     parsed = JSON.parse(rawJson);
   } catch {
@@ -848,7 +745,7 @@ async function generateGroundedAnswer(
   const validIndices = new Set(
     contextChunks
       .map((c) => c.citationIndex)
-      .filter((n): n is number => typeof n === 'number')
+      .filter((n) => typeof n === 'number')
   );
 
   const answerText =
@@ -885,13 +782,13 @@ async function generateGroundedAnswer(
   };
 }
 
-function extractClaims(answer: string): string[] {
+function extractClaims(answer) {
   const lines = answer
     .split(/\n+/)
     .map((l) => l.replace(/^[-*•]\s+/, '').trim())
     .filter(Boolean);
 
-  const claims: string[] = [];
+  const claims = [];
   for (const line of lines) {
     const sentences = line
       .split(/(?<=[.!?])\s+(?=[A-Z0-9])/)
@@ -904,10 +801,7 @@ function extractClaims(answer: string): string[] {
   return claims.slice(0, 10);
 }
 
-async function verifyAnswerClaims(
-  answer: string,
-  contextChunks: RerankedChunk[]
-): Promise<{ audit: FaithfulnessAudit | null; verifyInputTokens: number }> {
+async function verifyAnswerClaims(answer, contextChunks) {
   const claims = extractClaims(answer);
   if (claims.length === 0 || contextChunks.length === 0) {
     return { audit: null, verifyInputTokens: 0 };
@@ -922,15 +816,7 @@ async function verifyAnswerClaims(
 
   const claimsBlock = claims.map((claim, idx) => `CLAIM_${idx}: ${claim}`).join('\n');
 
-  const questions: Record<
-    string,
-    {
-      type: 'noul';
-      instructions: string;
-      criteria: { true_description: string; false_description: string };
-    }
-  > = {};
-
+  const questions = {};
   for (let i = 0; i < claims.length; i++) {
     questions[`claim_${i}`] = {
       type: 'noul',
@@ -962,14 +848,14 @@ async function verifyAnswerClaims(
   const validIndices = new Set(
     contextChunks
       .map((c) => c.citationIndex)
-      .filter((n): n is number => typeof n === 'number')
+      .filter((n) => typeof n === 'number')
   );
 
-  const verifiedClaims: ClaimVerification[] = claims.map((claim, idx) => {
+  const verifiedClaims = claims.map((claim, idx) => {
     const ans = response.answers?.[`claim_${idx}`];
     const prob = ans && ans.type === 'noul' ? ans.noul : 0;
     const confidence = ans && ans.type === 'noul' ? ans.confidence : 0;
-    const verdict: ClaimVerification['verdict'] =
+    const verdict =
       prob >= 0.72 ? 'verified' : prob >= 0.45 ? 'partial' : 'unsupported';
 
     const citedIndices = Array.from(
@@ -1011,13 +897,7 @@ async function verifyAnswerClaims(
   };
 }
 
-function estimateQueryCost(params: {
-  embeddingTokens: number;
-  rerankInputTokens: number;
-  verifyInputTokens: number;
-  llmInputTokens: number;
-  llmOutputTokens: number;
-}): { totalTokens: number; estimatedCostUsd: number; pricingNote: string } {
+function estimateQueryCost(params) {
   const cost =
     (params.embeddingTokens / 1_000_000) * PRICING_PER_1M.embeddingInput +
     (params.rerankInputTokens / 1_000_000) * PRICING_PER_1M.rerankInput +
@@ -1052,9 +932,9 @@ const upload = multer({
 
 const RATE_WINDOW_MS = 60_000;
 const MAX_REQUESTS_PER_WINDOW = 45;
-const rateBucket = new Map<string, number[]>();
+const rateBucket = new Map();
 
-function apiRateLimiter(req: AuthRequest, res: Response, next: NextFunction) {
+function apiRateLimiter(req, res, next) {
   const key = req.user?.uid || req.ip || 'anonymous';
   const now = Date.now();
   const timestamps = (rateBucket.get(key) ?? []).filter(
@@ -1082,17 +962,13 @@ function apiRateLimiter(req: AuthRequest, res: Response, next: NextFunction) {
   next();
 }
 
-function formatApiError(
-  error: unknown,
-  fallbackMessage: string
-): { status: number; message: string } {
-  const errObj = error as { status?: number; message?: string };
-  const rawMessage = errObj?.message || fallbackMessage;
+function formatApiError(error, fallbackMessage) {
+  const rawMessage = error?.message || fallbackMessage;
 
   if (
     rawMessage.includes('API_KEY_INVALID') ||
     rawMessage.includes('PERMISSION_DENIED') ||
-    errObj?.status === 403
+    error?.status === 403
   ) {
     return {
       status: 502,
@@ -1101,7 +977,7 @@ function formatApiError(
     };
   }
 
-  if (rawMessage.includes('RESOURCE_EXHAUSTED') || errObj?.status === 429) {
+  if (rawMessage.includes('RESOURCE_EXHAUSTED') || error?.status === 429) {
     return {
       status: 429,
       message:
@@ -1122,14 +998,7 @@ function formatApiError(
   return { status: 500, message: rawMessage || fallbackMessage };
 }
 
-async function prepareDocumentChunks(input: {
-  title: string;
-  source: string;
-  sourceType: SourceType;
-  text: string;
-  chunkSize: number;
-  chunkOverlap: number;
-}): Promise<PreparedIngestPayload> {
+async function prepareDocumentChunks(input) {
   const startedAt = Date.now();
   const normalized = normalizeText(input.text);
   if (!normalized || normalized.length < 20) {
@@ -1175,20 +1044,20 @@ async function prepareDocumentChunks(input: {
   };
 }
 
-export function createApiApp(): Express {
+export function createApiApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '6mb' }));
 
-  app.use((_req: Request, res: Response, next: NextFunction) => {
+  app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
 
-  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  app.use('/api', (req, res, next) => {
     const start = Date.now();
     res.on('finish', () => {
       console.log(
@@ -1198,54 +1067,50 @@ export function createApiApp(): Express {
     next();
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       service: 'verbatim-lab',
       vectorStore: 'firebase-firestore',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.post(
-    '/api/rag/prepare-text',
-    requireAuth,
-    apiRateLimiter,
-    async (req: AuthRequest, res: Response) => {
-      try {
-        const { title, source, text, chunkSize, chunkOverlap } = req.body ?? {};
-        if (typeof text !== 'string' || !text.trim()) {
-          return res.status(400).json({ error: 'Document text is required.' });
-        }
-        if (text.length > 500_000) {
-          return res
-            .status(400)
-            .json({ error: 'Pasted text exceeds the 500,000 character limit.' });
-        }
-
-        const prepared = await prepareDocumentChunks({
-          title: typeof title === 'string' && title.trim() ? title.trim() : 'Pasted Note',
-          source:
-            typeof source === 'string' && source.trim() ? source.trim() : 'pasted-text.txt',
-          sourceType: 'paste',
-          text,
-          chunkSize: Number(chunkSize) || 900,
-          chunkOverlap: chunkOverlap === undefined ? 15 : Number(chunkOverlap),
-        });
-
-        res.status(200).json(prepared);
-      } catch (error) {
-        const formatted = formatApiError(error, 'Failed to prepare text embeddings.');
-        res.status(formatted.status).json({ error: formatted.message });
+  app.post('/api/rag/prepare-text', requireAuth, apiRateLimiter, async (req, res) => {
+    try {
+      const { title, source, text, chunkSize, chunkOverlap } = req.body ?? {};
+      if (typeof text !== 'string' || !text.trim()) {
+        return res.status(400).json({ error: 'Document text is required.' });
       }
+      if (text.length > 500_000) {
+        return res
+          .status(400)
+          .json({ error: 'Pasted text exceeds the 500,000 character limit.' });
+      }
+
+      const prepared = await prepareDocumentChunks({
+        title: typeof title === 'string' && title.trim() ? title.trim() : 'Pasted Note',
+        source:
+          typeof source === 'string' && source.trim() ? source.trim() : 'pasted-text.txt',
+        sourceType: 'paste',
+        text,
+        chunkSize: Number(chunkSize) || 900,
+        chunkOverlap: chunkOverlap === undefined ? 15 : Number(chunkOverlap),
+      });
+
+      res.status(200).json(prepared);
+    } catch (error) {
+      const formatted = formatApiError(error, 'Failed to prepare text embeddings.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
-  );
+  });
 
   app.post(
     '/api/rag/prepare-file',
     requireAuth,
     apiRateLimiter,
-    (req: Request, res: Response, next: NextFunction) => {
+    (req, res, next) => {
       upload.single('file')(req, res, (err) => {
         if (err) {
           if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
@@ -1256,7 +1121,7 @@ export function createApiApp(): Express {
         next();
       });
     },
-    async (req: AuthRequest, res: Response) => {
+    async (req, res) => {
       try {
         if (!req.file) {
           return res.status(400).json({ error: 'No file was provided.' });
@@ -1291,227 +1156,208 @@ export function createApiApp(): Express {
     }
   );
 
-  app.post(
-    '/api/rag/prepare-sample',
-    requireAuth,
-    apiRateLimiter,
-    async (_req: AuthRequest, res: Response) => {
-      try {
-        const preparedDocs: PreparedIngestPayload[] = [];
-        for (const sample of SAMPLE_CORPUS_DOCUMENTS) {
-          const prepared = await prepareDocumentChunks({
-            title: sample.title,
-            source: sample.source,
-            sourceType: 'sample',
-            text: sample.content,
-            chunkSize: 900,
-            chunkOverlap: 15,
-          });
-          preparedDocs.push(prepared);
-        }
-        res.status(200).json({ documents: preparedDocs });
-      } catch (error) {
-        const formatted = formatApiError(error, 'Failed to embed sample corpus.');
-        res.status(formatted.status).json({ error: formatted.message });
-      }
-    }
-  );
-
-  app.post(
-    '/api/rag/embed-query',
-    requireAuth,
-    apiRateLimiter,
-    async (req: AuthRequest, res: Response) => {
-      try {
-        const queryStr = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-        if (!queryStr) {
-          return res.status(400).json({ error: 'Query cannot be empty.' });
-        }
-        if (queryStr.length > 2000) {
-          return res
-            .status(400)
-            .json({ error: 'Query must be 2,000 characters or fewer.' });
-        }
-
-        const start = Date.now();
-        const [queryVector] = await embedTexts([queryStr], 'RETRIEVAL_QUERY');
-        const embedMs = Date.now() - start;
-
-        res.json({
-          queryVector,
-          embedMs,
-          embeddingTokens: estimateTokens(queryStr),
+  app.post('/api/rag/prepare-sample', requireAuth, apiRateLimiter, async (_req, res) => {
+    try {
+      const preparedDocs = [];
+      for (const sample of SAMPLE_CORPUS_DOCUMENTS) {
+        const prepared = await prepareDocumentChunks({
+          title: sample.title,
+          source: sample.source,
+          sourceType: 'sample',
+          text: sample.content,
+          chunkSize: 900,
+          chunkOverlap: 15,
         });
-      } catch (error) {
-        const formatted = formatApiError(error, 'Failed to embed query.');
-        res.status(formatted.status).json({ error: formatted.message });
+        preparedDocs.push(prepared);
       }
+      res.status(200).json({ documents: preparedDocs });
+    } catch (error) {
+      const formatted = formatApiError(error, 'Failed to embed sample corpus.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
-  );
+  });
 
-  app.post(
-    '/api/rag/rerank-and-answer',
-    requireAuth,
-    apiRateLimiter,
-    async (req: AuthRequest, res: Response) => {
-      try {
-        const {
-          query: rawQuery,
-          candidates,
-          retrievalMode = 'hybrid',
-          hybridAlpha = 0.65,
-          topK = 8,
-          mmrLambda = 0.7,
-          rerankTopN = 4,
-          minRerankScore = 0.28,
-          verifyClaims = true,
-          embedMs = 0,
-          retrieveAndMmrMs = 0,
-          embeddingTokens = 0,
-        } = req.body ?? {};
+  app.post('/api/rag/embed-query', requireAuth, apiRateLimiter, async (req, res) => {
+    try {
+      const queryStr = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (!queryStr) {
+        return res.status(400).json({ error: 'Query cannot be empty.' });
+      }
+      if (queryStr.length > 2000) {
+        return res
+          .status(400)
+          .json({ error: 'Query must be 2,000 characters or fewer.' });
+      }
 
-        const queryStr = typeof rawQuery === 'string' ? rawQuery.trim() : '';
-        if (!queryStr) {
-          return res.status(400).json({ error: 'Query cannot be empty.' });
+      const start = Date.now();
+      const [queryVector] = await embedTexts([queryStr], 'RETRIEVAL_QUERY');
+      const embedMs = Date.now() - start;
+
+      res.json({
+        queryVector,
+        embedMs,
+        embeddingTokens: estimateTokens(queryStr),
+      });
+    } catch (error) {
+      const formatted = formatApiError(error, 'Failed to embed query.');
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/rag/rerank-and-answer', requireAuth, apiRateLimiter, async (req, res) => {
+    try {
+      const {
+        query: rawQuery,
+        candidates,
+        retrievalMode = 'hybrid',
+        hybridAlpha = 0.65,
+        topK = 8,
+        mmrLambda = 0.7,
+        rerankTopN = 4,
+        minRerankScore = 0.28,
+        verifyClaims = true,
+        embedMs = 0,
+        retrieveAndMmrMs = 0,
+        embeddingTokens = 0,
+      } = req.body ?? {};
+
+      const queryStr = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+      if (!queryStr) {
+        return res.status(400).json({ error: 'Query cannot be empty.' });
+      }
+
+      const safeCandidates = Array.isArray(candidates) ? candidates.slice(0, 16) : [];
+      const safeTopN = Math.min(12, Math.max(1, Number(rerankTopN) || 4));
+      const safeCutoff = Math.min(0.8, Math.max(0.1, Number(minRerankScore) || 0.28));
+      const safeMode = retrievalMode === 'dense' ? 'dense' : 'hybrid';
+      const safeAlpha = Math.min(1, Math.max(0.2, Number(hybridAlpha) || 0.65));
+
+      const rerankStart = Date.now();
+      const { reranked, rerankInputTokens } = await rerankCandidates(
+        queryStr,
+        safeCandidates,
+        safeTopN,
+        safeCutoff
+      );
+      const rerankMs = Date.now() - rerankStart;
+
+      const selectedContext = reranked.filter((c) => c.selectedForContext);
+
+      let answer = '';
+      let grounded = false;
+      let citedIndices = [];
+      let noAnswerReason;
+      let llmInputTokens = 0;
+      let llmOutputTokens = 0;
+      let generateMs = 0;
+      let verifyMs = 0;
+      let verifyInputTokens = 0;
+      let faithfulness = null;
+
+      if (selectedContext.length === 0) {
+        grounded = false;
+        noAnswerReason = `No retrieved chunks exceeded the calibrated rerank relevance cutoff (${safeCutoff.toFixed(
+          2
+        )}).`;
+        answer =
+          'I could not find sufficiently relevant evidence in your indexed documents to answer this question. Try ingesting a document covering this topic or adjusting your query.';
+      } else {
+        const genStart = Date.now();
+        const synth = await generateGroundedAnswer(queryStr, selectedContext);
+        generateMs = Date.now() - genStart;
+        answer = synth.answer;
+        grounded = synth.grounded;
+        citedIndices = synth.citedIndices;
+        noAnswerReason = synth.noAnswerReason;
+        llmInputTokens = synth.inputTokens;
+        llmOutputTokens = synth.outputTokens;
+
+        if (grounded && verifyClaims !== false) {
+          const verification = await verifyAnswerClaims(answer, selectedContext);
+          faithfulness = verification.audit;
+          verifyInputTokens = verification.verifyInputTokens;
+          verifyMs = verification.audit?.verifyMs ?? 0;
         }
+      }
 
-        const safeCandidates: RetrievedChunk[] = Array.isArray(candidates)
-          ? candidates.slice(0, 16)
-          : [];
-        const safeTopN = Math.min(12, Math.max(1, Number(rerankTopN) || 4));
-        const safeCutoff = Math.min(0.8, Math.max(0.1, Number(minRerankScore) || 0.28));
-        const safeMode: RetrievalMode = retrievalMode === 'dense' ? 'dense' : 'hybrid';
-        const safeAlpha = Math.min(1, Math.max(0.2, Number(hybridAlpha) || 0.65));
+      const safeEmbedMs = Math.max(0, Number(embedMs) || 0);
+      const safeRetrieveMs = Math.max(0, Number(retrieveAndMmrMs) || 0);
+      const totalMs = safeEmbedMs + safeRetrieveMs + rerankMs + generateMs + verifyMs;
 
-        const rerankStart = Date.now();
-        const { reranked, rerankInputTokens } = await rerankCandidates(
-          queryStr,
-          safeCandidates,
-          safeTopN,
-          safeCutoff
-        );
-        const rerankMs = Date.now() - rerankStart;
+      const costInfo = estimateQueryCost({
+        embeddingTokens: Math.max(0, Number(embeddingTokens) || 0),
+        rerankInputTokens,
+        verifyInputTokens,
+        llmInputTokens,
+        llmOutputTokens,
+      });
 
-        const selectedContext = reranked.filter((c) => c.selectedForContext);
+      const citedSet = new Set(citedIndices);
+      const sources = selectedContext.map((c) => ({
+        citationIndex: c.citationIndex ?? 0,
+        chunkId: c.chunkId,
+        documentId: c.documentId,
+        title: c.title,
+        source: c.source,
+        section: c.section,
+        position: c.position,
+        tokenCount: c.tokenCount,
+        content: c.content,
+        cosineSimilarity: c.cosineSimilarity,
+        bm25Score: c.bm25Score ?? 0,
+        rerankScore: c.rerankScore,
+        citedInAnswer: citedSet.has(c.citationIndex ?? -1),
+      }));
 
-        let answer = '';
-        let grounded = false;
-        let citedIndices: number[] = [];
-        let noAnswerReason: string | undefined;
-        let llmInputTokens = 0;
-        let llmOutputTokens = 0;
-        let generateMs = 0;
-        let verifyMs = 0;
-        let verifyInputTokens = 0;
-        let faithfulness: FaithfulnessAudit | null = null;
-
-        if (selectedContext.length === 0) {
-          grounded = false;
-          noAnswerReason = `No retrieved chunks exceeded the calibrated rerank relevance cutoff (${safeCutoff.toFixed(
-            2
-          )}).`;
-          answer =
-            'I could not find sufficiently relevant evidence in your indexed documents to answer this question. Try ingesting a document covering this topic or adjusting your query.';
-        } else {
-          const genStart = Date.now();
-          const synth = await generateGroundedAnswer(queryStr, selectedContext);
-          generateMs = Date.now() - genStart;
-          answer = synth.answer;
-          grounded = synth.grounded;
-          citedIndices = synth.citedIndices;
-          noAnswerReason = synth.noAnswerReason;
-          llmInputTokens = synth.inputTokens;
-          llmOutputTokens = synth.outputTokens;
-
-          if (grounded && verifyClaims !== false) {
-            const verification = await verifyAnswerClaims(answer, selectedContext);
-            faithfulness = verification.audit;
-            verifyInputTokens = verification.verifyInputTokens;
-            verifyMs = verification.audit?.verifyMs ?? 0;
-          }
-        }
-
-        const safeEmbedMs = Math.max(0, Number(embedMs) || 0);
-        const safeRetrieveMs = Math.max(0, Number(retrieveAndMmrMs) || 0);
-        const totalMs = safeEmbedMs + safeRetrieveMs + rerankMs + generateMs + verifyMs;
-
-        const costInfo = estimateQueryCost({
+      res.json({
+        query: queryStr,
+        answer,
+        grounded,
+        noAnswerReason,
+        citedIndices,
+        sources,
+        retrievedChunks: safeCandidates,
+        rerankedChunks: reranked,
+        faithfulness,
+        timings: {
+          embedMs: safeEmbedMs,
+          retrieveAndMmrMs: safeRetrieveMs,
+          rerankMs,
+          generateMs,
+          verifyMs,
+          totalMs,
+        },
+        usage: {
           embeddingTokens: Math.max(0, Number(embeddingTokens) || 0),
           rerankInputTokens,
           verifyInputTokens,
           llmInputTokens,
           llmOutputTokens,
-        });
-
-        const citedSet = new Set(citedIndices);
-        const sources: CitationSource[] = selectedContext.map((c) => ({
-          citationIndex: c.citationIndex ?? 0,
-          chunkId: c.chunkId,
-          documentId: c.documentId,
-          title: c.title,
-          source: c.source,
-          section: c.section,
-          position: c.position,
-          tokenCount: c.tokenCount,
-          content: c.content,
-          cosineSimilarity: c.cosineSimilarity,
-          bm25Score: c.bm25Score ?? 0,
-          rerankScore: c.rerankScore,
-          citedInAnswer: citedSet.has(c.citationIndex ?? -1),
-        }));
-
-        const payload: RAGQueryResponse = {
-          query: queryStr,
-          answer,
-          grounded,
-          noAnswerReason,
-          citedIndices,
-          sources,
-          retrievedChunks: safeCandidates,
-          rerankedChunks: reranked,
-          faithfulness,
-          timings: {
-            embedMs: safeEmbedMs,
-            retrieveAndMmrMs: safeRetrieveMs,
-            rerankMs,
-            generateMs,
-            verifyMs,
-            totalMs,
-          },
-          usage: {
-            embeddingTokens: Math.max(0, Number(embeddingTokens) || 0),
-            rerankInputTokens,
-            verifyInputTokens,
-            llmInputTokens,
-            llmOutputTokens,
-            ...costInfo,
-          },
-          settingsUsed: {
-            retrievalMode: safeMode,
-            hybridAlpha: safeAlpha,
-            topK: Number(topK) || 8,
-            mmrLambda: Number(mmrLambda) || 0.7,
-            rerankTopN: safeTopN,
-            minRerankScore: safeCutoff,
-            embeddingModel: EMBEDDING_MODEL,
-            rerankModel: RERANK_MODEL,
-            llmModel: ANSWER_MODEL,
-          },
-        };
-
-        res.json(payload);
-      } catch (error) {
-        const formatted = formatApiError(error, 'Failed to rerank and answer query.');
-        res.status(formatted.status).json({ error: formatted.message });
-      }
+          ...costInfo,
+        },
+        settingsUsed: {
+          retrievalMode: safeMode,
+          hybridAlpha: safeAlpha,
+          topK: Number(topK) || 8,
+          mmrLambda: Number(mmrLambda) || 0.7,
+          rerankTopN: safeTopN,
+          minRerankScore: safeCutoff,
+          embeddingModel: EMBEDDING_MODEL,
+          rerankModel: RERANK_MODEL,
+          llmModel: ANSWER_MODEL,
+        },
+      });
+    } catch (error) {
+      const formatted = formatApiError(error, 'Failed to rerank and answer query.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
-  );
+  });
 
-  app.use('/api', (_req: Request, res: Response) => {
+  app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err, _req, res, _next) => {
     console.error('Unhandled Express API error:', err);
     const formatted = formatApiError(err, 'Internal server error.');
     if (!res.headersSent) {
