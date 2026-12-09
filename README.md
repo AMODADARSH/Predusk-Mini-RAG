@@ -1,8 +1,8 @@
 # Verbatim Lab — Mini RAG Workbench
 
 **Submission Links**
-- **Live URL:** `<ADD_YOUR_DEPLOYED_URL_HERE>`
-- **Public GitHub Repo:** `<ADD_YOUR_GITHUB_REPO_URL_HERE>`
+- **Live URL:** `<ADD_YOUR_VERCEL_PRODUCTION_URL_HERE>`
+- **Public GitHub Repo:** `https://github.com/AMODADARSH/predusk-mini-rag`
 - **Candidate Resume:** `<ADD_YOUR_RESUME_LINK_HERE>`
 
 Verbatim Lab is a production-minded Mini RAG web application built with React, TypeScript, Express, **Firebase Cloud Firestore (Spark free tier — no credit card required)**, and the Google `@google/genai` SDK. Users ingest pasted text or upload `.txt`, `.md`, and `.pdf` files into a cloud-hosted vector store, query their corpus through a transparent **Hybrid Dense + Okapi BM25 RRF + MMR → Calibrated Reranker → Citation-Grounded LLM → Sentence-Level Claim Faithfulness Verifier** pipeline, explore their live vector space in an **Interactive 2D PCA Embedding Atlas**, inspect per-stage latency and rough token/cost estimates, and validate quality with a built-in **5-Q/A Gold Evaluation Suite** with JSON report export.
@@ -23,15 +23,16 @@ Verbatim Lab is a production-minded Mini RAG web application built with React, T
                │ (Hybrid BM25+Dense RRF, MMR, 2D PCA)     │ (Firebase ID Token)
                ▼                                          ▼
 ┌─────────────────────────────────────┐    ┌─────────────────────────────────┐
-│   Cloud Firestore (Spark Free Tier) │    │   Express Server (server.ts)    │
-│  · users/{uid}                      │    │  · Firebase Admin verifyIdToken │
+│   Cloud Firestore (Spark Free Tier) │    │  Express API (api/index.js)     │
+│  · users/{uid}                      │    │  · RS256 Firebase JWT verifier  │
 │  · users/{uid}/documents/{sha256}   │    │  · In-memory PDF/MD/TXT parser  │
 │  · users/{uid}/chunks/{sha256}_{pos}│    │  · Heading-aware chunker (900t) │
-│    (768d L2 vector + metadata)      │    │  · Server-side @google/genai:   │
-│  · users/{uid}/queryLogs/{logId}    │    │    - gemini-embedding-2 (768d)  │
-└─────────────────────────────────────┘    │    - gemini-decision-1 (rerank) │
+│    (768d L2 vector + metadata)      │    │  · Server-side @google/genai +  │
+│  · users/{uid}/queryLogs/{logId}    │    │    automatic Groq fallback:     │
+└─────────────────────────────────────┘    │    - gemini-embedding-2 (768d)  │
+                                           │    - gemini-decision-1 (rerank) │
                                            │    - gemini-4-hydrogen (answer) │
-                                           │    - gemini-decision-1 (verify) │
+                                           │    - llama-3.3-70b / 3.1-8b     │
                                            └─────────────────────────────────┘
 ```
 
@@ -61,9 +62,9 @@ Verbatim Lab is a production-minded Mini RAG web application built with React, T
 | **Chunking** | Heading-aware recursive splitter (`api/index.js`) | `900` target tokens (configurable `300–1200`), `15%` overlap (`~135` tokens). Captures Markdown/numbered headings as `section` metadata alongside `source`, `title`, `position`, `charStart`, `charEnd`, and `tokenCount`. |
 | **Embeddings** | Google `gemini-embedding-2` | `768` dims, `RETRIEVAL_DOCUMENT` at ingest, `RETRIEVAL_QUERY` at query time, L2-normalized. |
 | **Retriever** | Hybrid Dense Cosine + Okapi BM25 RRF + MMR (`src/lib/vectorMath.ts`) | Combines exact 768d cosine similarity with technical-aware Okapi BM25 (`k1 = 1.5`, `b = 0.75`) via Reciprocal Rank Fusion (`α = 0.65`, `k = 60`, toggleable to Dense Only), then applies MMR (`λ = 0.70`) to select Top-`8` diverse candidates. |
-| **Reranker** | Google `gemini-decision-1` (Decisions API `v1beta`) | Scores all `8` MMR candidates in a single batched zero-output-token call against a 5-level relevance rubric (`0–4`, normalized to `0.00–1.00`). Keeps Top-`4` chunks with `rerankScore >= 0.28`. |
-| **Answering LLM** | Google `gemini-4-hydrogen` (`ThinkingLevel.LOW`) | Strict JSON schema (`answer`, `grounded`, `citedIndices`, `noAnswerReason`). Enforces inline `[1]`, `[2]` citations mapped to snippets below the answer and graceful no-answer abstention when evidence is missing. |
-| **Claim Verifier** | Google `gemini-decision-1` (`noul` Entailment) | Splits grounded answers into atomic sentences and verifies each claim against the retrieved context in one batched zero-output-token pass, reporting calibrated `P(entailed)` (`Verified ≥ 0.70`, `Partial ≥ 0.45`, `Unsupported < 0.45`). |
+| **Reranker** | Google `gemini-decision-1` (fallback: Groq `llama-3.3-70b-versatile`) | Scores all `8` MMR candidates in a single batched zero-output-token call against a 5-level relevance rubric (`0–4`, normalized to `0.00–1.00`). Keeps Top-`4` chunks with `rerankScore >= 0.28`. |
+| **Answering LLM** | Google `gemini-4-hydrogen` (`ThinkingLevel.LOW`, fallback: `gemini-3.1-flash-lite` → Groq `llama-3.3-70b-versatile` → `llama-3.1-8b-instant`) | Strict JSON schema (`answer`, `grounded`, `citedIndices`, `noAnswerReason`). Enforces inline `[1]`, `[2]` citations mapped to snippets below the answer and graceful no-answer abstention when evidence is missing. |
+| **Claim Verifier** | Google `gemini-decision-1` (`noul` Entailment, fallback: Groq `llama-3.1-8b-instant`) | Splits grounded answers into atomic sentences and verifies each claim against the retrieved context in one batched zero-output-token pass, reporting calibrated `P(entailed)` (`Verified ≥ 0.72`, `Partial ≥ 0.45`, `Unsupported < 0.45`). |
 | **Embedding Atlas** | Exact 2D Power-Iteration PCA (`src/lib/vectorMath.ts`) | Projects the corpus's real 768-dim L2-normalized chunk vectors and live query vector into an interactive 2D SVG map showing PC1/PC2 variance explained, kept citations, and reranker-filtered candidates. |
 
 ---
