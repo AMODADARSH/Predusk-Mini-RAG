@@ -1,0 +1,6 @@
+{
+  "name": "Verbatim Lab",
+  "description": "Mini RAG workbench with Cloud Firestore vector retrieval, MMR diversity, Gemini calibrated reranking, grounded inline citations, and a 5-Q/A evaluation suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

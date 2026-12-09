@@ -1,0 +1,301 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Explicitly supports zero-friction Firebase Anonymous guest sessions alongside verified Google accounts
+    function isAuthorizedUser() {
+      return isSignedIn() && (
+        request.auth.token.firebase.sign_in_provider == 'anonymous' ||
+        request.auth.token.email_verified == true
+      );
+    }
+
+    function isOwner(userId) {
+      return isAuthorizedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSha256(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.uid is string &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIndexedDocument(data, userId, documentId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'source',
+          'sourceType',
+          'contentHash',
+          'chunkSize',
+          'chunkOverlap',
+          'chunkCount',
+          'totalTokens',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'source',
+          'sourceType',
+          'contentHash',
+          'chunkSize',
+          'chunkOverlap',
+          'chunkCount',
+          'totalTokens',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.source is string &&
+        data.source.size() >= 1 &&
+        data.source.size() <= 200 &&
+        data.sourceType is string &&
+        data.sourceType.size() >= 2 &&
+        data.sourceType.size() <= 16 &&
+        data.sourceType in ['paste', 'txt', 'md', 'pdf', 'sample'] &&
+        isValidSha256(data.contentHash) &&
+        data.contentHash == documentId &&
+        data.chunkSize is number &&
+        data.chunkSize >= 200 &&
+        data.chunkSize <= 1500 &&
+        data.chunkOverlap is number &&
+        data.chunkOverlap >= 0 &&
+        data.chunkOverlap <= 35 &&
+        data.chunkCount is number &&
+        data.chunkCount >= 1 &&
+        data.chunkCount <= 500 &&
+        data.totalTokens is number &&
+        data.totalTokens >= 1 &&
+        data.totalTokens <= 200000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVectorChunk(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'documentId',
+          'title',
+          'source',
+          'section',
+          'position',
+          'charStart',
+          'charEnd',
+          'tokenCount',
+          'content',
+          'embedding',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'documentId',
+          'title',
+          'source',
+          'section',
+          'position',
+          'charStart',
+          'charEnd',
+          'tokenCount',
+          'content',
+          'embedding',
+          'createdAt'
+        ]) &&
+        data.ownerId is string &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidSha256(data.documentId) &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.source is string &&
+        data.source.size() >= 1 &&
+        data.source.size() <= 200 &&
+        data.section is string &&
+        data.section.size() >= 1 &&
+        data.section.size() <= 150 &&
+        data.position is number &&
+        data.position >= 0 &&
+        data.position <= 500 &&
+        data.charStart is number &&
+        data.charStart >= 0 &&
+        data.charEnd is number &&
+        data.charEnd >= data.charStart &&
+        data.tokenCount is number &&
+        data.tokenCount >= 1 &&
+        data.tokenCount <= 4000 &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 16000 &&
+        data.embedding is list &&
+        data.embedding.size() == 768 &&
+        data.embedding[0] is number &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidQueryLog(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'query',
+          'answer',
+          'grounded',
+          'retrievedCount',
+          'rerankedCount',
+          'totalLatencyMs',
+          'estimatedInputTokens',
+          'estimatedOutputTokens',
+          'estimatedCostUsd',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'query',
+          'answer',
+          'grounded',
+          'retrievedCount',
+          'rerankedCount',
+          'totalLatencyMs',
+          'estimatedInputTokens',
+          'estimatedOutputTokens',
+          'estimatedCostUsd',
+          'createdAt'
+        ]) &&
+        data.ownerId is string &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        data.query is string &&
+        data.query.size() >= 1 &&
+        data.query.size() <= 2000 &&
+        data.answer is string &&
+        data.answer.size() >= 1 &&
+        data.answer.size() <= 12000 &&
+        data.grounded is bool &&
+        data.retrievedCount is number &&
+        data.retrievedCount >= 0 &&
+        data.retrievedCount <= 50 &&
+        data.rerankedCount is number &&
+        data.rerankedCount >= 0 &&
+        data.rerankedCount <= 50 &&
+        data.totalLatencyMs is number &&
+        data.totalLatencyMs >= 0 &&
+        data.estimatedInputTokens is number &&
+        data.estimatedInputTokens >= 0 &&
+        data.estimatedOutputTokens is number &&
+        data.estimatedOutputTokens >= 0 &&
+        data.estimatedCostUsd is number &&
+        data.estimatedCostUsd >= 0 &&
+        data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+      allow delete: if false;
+
+      match /documents/{documentId} {
+        allow get: if isOwner(userId) && isValidSha256(documentId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidSha256(documentId) &&
+          isValidIndexedDocument(incoming(), userId, documentId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidSha256(documentId) &&
+          isValidIndexedDocument(incoming(), userId, documentId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().contentHash == existing().contentHash &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'source',
+            'sourceType',
+            'chunkSize',
+            'chunkOverlap',
+            'chunkCount',
+            'totalTokens',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidSha256(documentId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /chunks/{chunkId} {
+        allow get: if isOwner(userId) && isValidId(chunkId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(chunkId) &&
+          isValidVectorChunk(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/users/$(userId)/documents/$(incoming().documentId));
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(chunkId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /queryLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(logId) &&
+          isValidQueryLog(incoming(), userId) &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
